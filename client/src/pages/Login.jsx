@@ -1,4 +1,4 @@
-import { SignIn, useAuth } from "@clerk/clerk-react";
+import { SignIn, useAuth } from "@clerk/react";
 import { Navigate } from "react-router-dom";
 import { APP_NAME } from "../utils/constants.js";
 

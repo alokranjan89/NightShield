@@ -1,8 +1,9 @@
 import SOS from "../models/SOS.js";
-import Contact from "../models/Contact.js";
 import User from "../models/User.js";
 import cloudinary from "../config/cloudinary.js";
-import { getConnectedUsers, getIO, getUserSocketIds } from "../socketStore.js";
+import { unlink } from "node:fs/promises";
+import { MAX_EVIDENCE_PER_SOS, validateEvidenceFile } from "../middleware/uploadMiddleware.js";
+import { getIO, getUserSocketIds } from "../socketStore.js";
 
 const DEFAULT_NEARBY_RADIUS_METERS = 20000;
 
@@ -11,52 +12,34 @@ function normalizeCoordinate(value) {
   return Number.isFinite(normalized) ? normalized : null;
 }
 
-function buildAlertPayload({
-  sos,
-  reqBody,
-  userId,
-  user,
-  source,
-  targetContact,
-  contactsCount,
-  contactsNotified,
-  nearbyUsers,
-  location,
-  message,
-  recipientType,
-}) {
+function buildAlertPayload({ sos, source, location }) {
   return {
     id: sos._id.toString(),
     type: "Emergency SOS",
     status: "Active",
     createdAt: sos.createdAt,
-    message,
-    sender: user?.name || "Unknown user",
-    senderEmail: user?.email || "",
-    senderId: userId,
+    message: "A nearby user triggered an SOS.",
+    sender: "Nearby user",
     source: source || "manual",
-    targetContact,
-    contactsCount,
-    contactsNotified,
-    nearbyUsers,
-    recipientType,
     location,
-    payload: reqBody,
-    sos,
   };
 }
 
 function formatSOSResponse(sos) {
+  const safeSOS = typeof sos.toObject === "function" ? sos.toObject() : { ...sos };
+  const safeEvidence = (safeSOS.evidence || []).map(({ url: _url, ...entry }) => entry);
+  safeSOS.evidence = safeEvidence;
   return {
     id: sos._id.toString(),
     type: "Emergency SOS",
     status: sos.status === "resolved" ? "Resolved" : "Active",
     createdAt: sos.createdAt,
     resolvedAt: sos.resolvedAt,
-    message:
-      sos.status === "resolved"
-        ? "SOS session resolved"
-        : "SOS created and alerts sent",
+    message: sos.status === "resolved"
+      ? "SOS session resolved"
+      : sos.nearbyUsers > 0
+      ? "SOS created and nearby recipients were notified."
+      : "SOS created; no nearby recipients were notified.",
     sender: sos.userName || "Unknown user",
     senderEmail: sos.userEmail || "",
     senderId: sos.userId,
@@ -66,8 +49,8 @@ function formatSOSResponse(sos) {
     contactsNotified: sos.contactsNotified || 0,
     nearbyUsers: sos.nearbyUsers || 0,
     location: sos.location || null,
-    evidence: sos.evidence || [],
-    sos,
+    evidence: safeEvidence,
+    sos: safeSOS,
   };
 }
 
@@ -78,14 +61,24 @@ function sanitizeFolderSegment(value, fallback) {
     .replace(/^-|-$/g, "") || fallback;
 }
 
-async function uploadBufferToCloudinary({ buffer, mimeType, folder, resourceType }) {
-  const dataUri = `data:${mimeType};base64,${buffer.toString("base64")}`;
-
-  return cloudinary.uploader.upload(dataUri, {
+async function uploadFileToCloudinary({ path, folder, resourceType }) {
+  return cloudinary.uploader.upload(path, {
     folder,
     resource_type: resourceType,
+    type: "authenticated",
+    timeout: Number(process.env.SOS_EVIDENCE_PROVIDER_TIMEOUT_MS) || 60000,
   });
 }
+
+function getEvidenceUrl(evidence) {
+  return cloudinary.utils.private_download_url(evidence.publicId, evidence.format, {
+    type: "authenticated",
+    resource_type: evidence.resourceType,
+    expires_at: Math.floor(Date.now() / 1000) + 300,
+  });
+}
+
+let evidenceUploadsInFlight = 0;
 
 export const createSOS = async (req, res) => {
   try {
@@ -99,8 +92,6 @@ export const createSOS = async (req, res) => {
     if (!userId) {
       return res.status(400).json({ message: "userId is required" });
     }
-
-    const nearbyRecipients = [];
 
     const sos = new SOS({
       userId,
@@ -122,12 +113,7 @@ export const createSOS = async (req, res) => {
 
     await sos.save();
 
-    const savedContacts = await Contact.find({ userId });
-
-    savedContacts.forEach((contact) => {
-      console.log(`Alert sent to ${contact.name} (${contact.phone})`);
-    });
-
+    let eligibleNearbyUserIds = [];
     if (normalizedLocation) {
       const matchedUsers = await User.find({
         location: {
@@ -141,77 +127,36 @@ export const createSOS = async (req, res) => {
         },
       });
 
-      matchedUsers
-        .filter((nearbyUser) => nearbyUser.userId && nearbyUser.userId !== userId)
-        .forEach((nearbyUser) => {
-          nearbyRecipients.push(nearbyUser.userId);
-          console.log(`Nearby user alert: ${nearbyUser.userId}`);
-        });
-
-      console.log(
-        "SOS nearby match summary:",
-        JSON.stringify({
-          senderId: userId,
-          location: normalizedLocation,
-          nearbyRadiusMeters,
-          matchedUsers: matchedUsers.map((nearbyUser) => nearbyUser.userId || "(missing userId)"),
-        })
-      );
-    } else {
-      console.log(`SOS created without normalized location for user ${userId}`);
+      eligibleNearbyUserIds = [
+        ...new Set(
+          matchedUsers
+            .map((nearbyUser) => nearbyUser.userId)
+            .filter((nearbyUserId) => nearbyUserId && nearbyUserId !== userId)
+        ),
+      ];
     }
 
-    if (nearbyRecipients.length === 0) {
-      const connectedUsers = Object.keys(getConnectedUsers()).filter(
-        (connectedUserId) => connectedUserId !== userId
-      );
-
-      connectedUsers.forEach((connectedUserId) => {
-        nearbyRecipients.push(connectedUserId);
-      });
-
-      if (connectedUsers.length > 0) {
-        console.log(
-          `No nearby users with stored location found for ${userId}. Falling back to connected users: ${connectedUsers.join(", ")}`
-        );
-      }
-    }
-
-    const uniqueNearbyRecipients = [...new Set(nearbyRecipients)];
-    const sentUserIds = new Set();
-
-    uniqueNearbyRecipients.forEach((nearbyUserId) => {
+    const notifiedUserIds = [];
+    eligibleNearbyUserIds.forEach((nearbyUserId) => {
       const socketIds = getUserSocketIds(nearbyUserId);
 
-      if (io && socketIds.length > 0 && !sentUserIds.has(nearbyUserId)) {
+      if (io && socketIds.length > 0) {
         const payload = buildAlertPayload({
           sos,
-          reqBody: req.body,
-          userId,
-          user,
           source,
-          targetContact,
-          contactsCount: contacts.length,
-          contactsNotified: 0,
-          nearbyUsers: uniqueNearbyRecipients.length,
           location: normalizedLocation,
-          message: `${user?.name || "Someone"} triggered an SOS nearby.`,
-          recipientType: "nearby",
         });
 
         socketIds.forEach((socketId) => {
           io.to(socketId).emit("SOS_ALERT", payload);
         });
 
-        console.log(`Delivered SOS_ALERT to ${nearbyUserId} on ${socketIds.length} socket(s)`);
-        sentUserIds.add(nearbyUserId);
-      } else if (!sentUserIds.has(nearbyUserId)) {
-        console.log(`No active socket found for nearby user: ${nearbyUserId}`);
+        notifiedUserIds.push(nearbyUserId);
       }
     });
 
-    sos.notifiedUserIds = uniqueNearbyRecipients;
-    sos.nearbyUsers = uniqueNearbyRecipients.length;
+    sos.notifiedUserIds = notifiedUserIds;
+    sos.nearbyUsers = notifiedUserIds.length;
     await sos.save();
 
     res.status(201).json({
@@ -265,36 +210,73 @@ export const resolveSOS = async (req, res) => {
 };
 
 export const uploadSOSEvidence = async (req, res) => {
+  let uploadedAsset;
+  let uploadSlotAcquired = false;
   try {
     const file = req.file;
-    const { userId, sosId = "session", mediaType = "photo", captureAt = "" } = req.body;
+    const authUserId = req.auth?.userId;
+    const { sosId, mediaType = "photo", captureAt = "" } = req.body || {};
+
+    if (!authUserId) {
+      return res.status(401).json({ message: "Unauthorized" });
+    }
+
+    if (!sosId) {
+      return res.status(400).json({ message: "sosId is required" });
+    }
+
+    if (typeof sosId !== "string" || !/^[a-fA-F0-9]{24}$/.test(sosId)) {
+      return res.status(400).json({ message: "Invalid sosId" });
+    }
 
     if (!file) {
       return res.status(400).json({ message: "media file is required" });
     }
 
-    if (!userId) {
-      return res.status(400).json({ message: "userId is required" });
+    if (!["photo", "video"].includes(mediaType)) {
+      return res.status(400).json({ message: "mediaType must be photo or video" });
+    }
+
+    try {
+      await validateEvidenceFile(file, mediaType);
+    } catch {
+      return res.status(415).json({ message: "File content does not match a supported evidence type." });
+    }
+
+    const ownedSOS = await SOS.findOne({ _id: sosId, userId: authUserId });
+
+    if (!ownedSOS) {
+      return res.status(404).json({ message: "SOS not found" });
+    }
+
+    if ((ownedSOS.evidence || []).length >= MAX_EVIDENCE_PER_SOS) {
+      return res.status(409).json({ message: `This SOS already has the maximum of ${MAX_EVIDENCE_PER_SOS} evidence files.` });
+    }
+
+    if (evidenceUploadsInFlight >= 2) {
+      return res.status(429).json({ message: "Evidence uploads are busy. Please retry shortly." });
     }
 
     const evidenceFolder = [
       "nightshield",
       "sos-evidence",
-      sanitizeFolderSegment(userId, "unknown-user"),
+      sanitizeFolderSegment(authUserId, "unknown-user"),
       sanitizeFolderSegment(sosId, "session"),
     ].join("/");
 
     const resourceType = mediaType === "video" ? "video" : "image";
-    const result = await uploadBufferToCloudinary({
-      buffer: file.buffer,
-      mimeType: file.mimetype,
+    evidenceUploadsInFlight += 1;
+    uploadSlotAcquired = true;
+    const result = await uploadFileToCloudinary({
+      path: file.path,
       folder: evidenceFolder,
       resourceType,
     });
+    uploadedAsset = { publicId: result.public_id, resourceType };
 
     const evidenceEntry = {
       publicId: result.public_id,
-      url: result.secure_url,
+      url: "",
       mediaType,
       resourceType,
       bytes: result.bytes,
@@ -305,14 +287,22 @@ export const uploadSOSEvidence = async (req, res) => {
       createdAt: captureAt || new Date().toISOString(),
     };
 
-    let updatedSOS = null;
+    const updatedSOS = await SOS.findOneAndUpdate(
+      {
+        _id: sosId,
+        userId: authUserId,
+        $expr: {
+          $lt: [{ $size: { $ifNull: ["$evidence", []] } }, MAX_EVIDENCE_PER_SOS],
+        },
+      },
+      { $push: { evidence: evidenceEntry } },
+      { new: true }
+    );
 
-    if (sosId && sosId !== "session" && sosId.match(/^[a-fA-F0-9]{24}$/)) {
-      updatedSOS = await SOS.findByIdAndUpdate(
-        sosId,
-        { $push: { evidence: evidenceEntry } },
-        { new: true }
-      );
+    if (!updatedSOS) {
+      await cloudinary.uploader.destroy(result.public_id, { resource_type: resourceType, type: "authenticated", invalidate: true });
+      uploadedAsset = null;
+      return res.status(409).json({ message: `This SOS already has the maximum of ${MAX_EVIDENCE_PER_SOS} evidence files.` });
     }
 
     return res.status(201).json({
@@ -320,7 +310,6 @@ export const uploadSOSEvidence = async (req, res) => {
       publicId: result.public_id,
       mediaType,
       resourceType,
-      url: result.secure_url,
       bytes: result.bytes,
       format: result.format,
       width: result.width || null,
@@ -330,9 +319,47 @@ export const uploadSOSEvidence = async (req, res) => {
       sosId: updatedSOS?._id?.toString() || sosId,
     });
   } catch (error) {
+    if (uploadedAsset) {
+      try {
+        await cloudinary.uploader.destroy(uploadedAsset.publicId, {
+          resource_type: uploadedAsset.resourceType,
+          type: "authenticated",
+          invalidate: true,
+        });
+      } catch {
+        console.error("SOS evidence cleanup failed");
+      }
+    }
+    console.error("SOS evidence upload failed:", error?.name || "UnknownError");
+    if (error?.http_code === 429 || error?.name === "TimeoutError") {
+      return res.status(503).json({ message: "Evidence storage is temporarily unavailable. Please retry." });
+    }
     return res.status(500).json({
-      message: error.message || "Unable to upload SOS evidence",
+      message: "Unable to upload SOS evidence",
     });
+  } finally {
+    if (uploadSlotAcquired) evidenceUploadsInFlight -= 1;
+    if (req.file?.path) await unlink(req.file.path).catch(() => {});
+  }
+};
+
+export const getSOSEvidenceAccess = async (req, res) => {
+  try {
+    const { sosId } = req.params;
+    const { publicId } = req.query;
+    const authUserId = req.auth?.userId;
+    if (!/^[a-fA-F0-9]{24}$/.test(sosId)) return res.status(400).json({ message: "Invalid sosId" });
+    if (typeof publicId !== "string" || !publicId || publicId.length > 512) return res.status(400).json({ message: "Invalid evidence ID" });
+
+    const sos = await SOS.findOne({ _id: sosId, userId: authUserId });
+    if (!sos) return res.status(404).json({ message: "SOS not found" });
+
+    const evidence = (sos.evidence || []).find((entry) => entry.publicId === publicId);
+    if (!evidence) return res.status(404).json({ message: "Evidence not found" });
+
+    return res.status(200).json({ url: getEvidenceUrl(evidence), expiresIn: 300 });
+  } catch {
+    return res.status(503).json({ message: "Evidence is temporarily unavailable." });
   }
 };
 

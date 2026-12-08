@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { useAuth } from "@clerk/clerk-react";
+import { useAuth } from "@clerk/react";
 import useSOSContext from "../hooks/useSOSContext.js";
 
 import { MapContainer, Marker, Popup, TileLayer, useMap } from "react-leaflet";
@@ -9,7 +9,12 @@ import "leaflet-routing-machine/dist/leaflet-routing-machine.css";
 import L from "leaflet";
 import "leaflet-routing-machine";
 import { startAlarm, stopAlarm } from "../utils/alarm.js";
-import { uploadSOSEvidence } from "../services/api.js";
+import { getSOSEvidenceUrl, uploadSOSEvidence } from "../services/api.js";
+import {
+  getAlertLocation,
+  getAlertTitle,
+  getReceiverDetails,
+} from "../utils/sosAlert.js";
 
 delete L.Icon.Default.prototype._getIconUrl;
 L.Icon.Default.mergeOptions({
@@ -42,45 +47,6 @@ function Routing({ from, to }) {
   return null;
 }
 
-function normalizeLocation(location) {
-  if (!location) {
-    return null;
-  }
-
-  const lat = location.lat ?? location.latitude;
-  const lng = location.lng ?? location.longitude;
-
-  if (typeof lat !== "number" || typeof lng !== "number") {
-    return null;
-  }
-
-  return { lat, lng };
-}
-
-function getAlertLocation(alert) {
-  if (!alert) {
-    return null;
-  }
-
-  return (
-    normalizeLocation(alert.location) ||
-    normalizeLocation(alert.sos?.location) ||
-    normalizeLocation(alert.payload?.location)
-  );
-}
-
-function getAlertTitle(alert, isSender) {
-  if (isSender) {
-    return alert?.payload?.user?.name || "Your SOS";
-  }
-
-  return (
-    alert?.sender ||
-    alert?.payload?.user?.name ||
-    "Nearby SOS"
-  );
-}
-
 function getAlertSettings(alert) {
   return {
     soundEnabled:
@@ -91,23 +57,6 @@ function getAlertSettings(alert) {
       alert?.payload?.settings?.cameraEnabled ??
       alert?.settings?.cameraEnabled ??
       false,
-  };
-}
-
-function getReceiverDetails(alert) {
-  return {
-    senderName:
-      alert?.sender || alert?.payload?.user?.name || "Unknown sender",
-    senderEmail:
-      alert?.senderEmail || alert?.payload?.user?.email || "Not available",
-    source:
-      alert?.source || alert?.payload?.source || "manual",
-    targetContactName:
-      alert?.targetContact?.name || alert?.payload?.targetContact?.name || "Not specified",
-    contactsNotified:
-      alert?.contactsNotified ?? alert?.payload?.contacts?.length ?? 0,
-    nearbyUsers:
-      alert?.nearbyUsers ?? 0,
   };
 }
 
@@ -129,6 +78,7 @@ export default function SOSActive() {
   const [recordingUrl, setRecordingUrl] = useState("");
   const [recordingFileName, setRecordingFileName] = useState("");
   const [uploadedVideo, setUploadedVideo] = useState(null);
+  const [failedVideoFile, setFailedVideoFile] = useState(null);
   const [photoCaptures, setPhotoCaptures] = useState([]);
   const videoRef = useRef(null);
   const streamRef = useRef(null);
@@ -144,6 +94,28 @@ export default function SOSActive() {
   const sessionSettings = useMemo(() => getAlertSettings(alert), [alert]);
   const receiverDetails = useMemo(() => getReceiverDetails(alert), [alert]);
   const evidenceSessionId = activeAlert?.id || alert?.id || "session";
+
+  const uploadEvidence = useCallback(async (file, metadata) => {
+    if (!activeAlert?.payload?.user?.id) {
+      throw new Error("Missing sender identity for evidence upload.");
+    }
+    return uploadSOSEvidence({
+      file,
+      userId: activeAlert.payload.user.id,
+      sosId: evidenceSessionId,
+      getToken,
+      ...metadata,
+    });
+  }, [activeAlert?.payload?.user?.id, evidenceSessionId, getToken]);
+
+  async function openSavedEvidence(publicId) {
+    try {
+      const url = await getSOSEvidenceUrl({ sosId: evidenceSessionId, publicId, getToken });
+      window.location.assign(url);
+    } catch (error) {
+      setCameraError(error.message || "Unable to open saved evidence. Please retry.");
+    }
+  }
 
   useEffect(() => {
     return () => {
@@ -201,20 +173,6 @@ export default function SOSActive() {
 
     let isCancelled = false;
 
-    async function uploadEvidence(file, metadata) {
-      if (!activeAlert?.payload?.user?.id) {
-        throw new Error("Missing sender identity for evidence upload.");
-      }
-
-      return uploadSOSEvidence({
-        file,
-        userId: activeAlert.payload.user.id,
-        sosId: evidenceSessionId,
-        getToken,
-        ...metadata,
-      });
-    }
-
     async function startRecording(stream) {
       if (typeof MediaRecorder === "undefined") {
         return;
@@ -266,6 +224,7 @@ export default function SOSActive() {
             .replace(/[:.]/g, "-")}.webm`;
           setRecordingFileName(nextFileName);
           setIsUploadingVideo(true);
+          setFailedVideoFile(videoFile);
           const videoFile = new File([nextBlob], nextFileName, {
             type: nextBlob.type || "video/webm",
           });
@@ -276,6 +235,7 @@ export default function SOSActive() {
           })
             .then((result) => {
               setUploadedVideo(result);
+              setFailedVideoFile(null);
             })
             .catch((error) => {
               setCameraError(error.message || "Video upload failed.");
@@ -330,6 +290,7 @@ export default function SOSActive() {
           status: "uploading",
           cloudUrl: "",
           error: "",
+          file: null,
         },
         ...current,
       ].slice(0, 6));
@@ -356,6 +317,9 @@ export default function SOSActive() {
       const photoFile = new File([blob], `nightshield-photo-${captureId}.jpg`, {
         type: "image/jpeg",
       });
+      setPhotoCaptures((current) => current.map((capture) =>
+        capture.id === captureId ? { ...capture, file: photoFile } : capture
+      ));
 
       try {
         const result = await uploadEvidence(photoFile, {
@@ -369,7 +333,7 @@ export default function SOSActive() {
               ? {
                   ...capture,
                   status: "uploaded",
-                  cloudUrl: result.url,
+                  cloudUrl: "",
                   cloudId: result.publicId,
                 }
               : capture
@@ -463,6 +427,7 @@ export default function SOSActive() {
     evidenceSessionId,
     getToken,
     isSender,
+    uploadEvidence,
     sessionSettings.cameraEnabled,
   ]);
 
@@ -528,7 +493,7 @@ export default function SOSActive() {
                   <div className="rounded-2xl border border-white/10 bg-white/5 p-4 backdrop-blur">
                     <p className="text-xs uppercase tracking-[0.24em] text-slate-400">Cloud Video</p>
                     <p className="mt-2 text-base font-semibold text-white">
-                      {uploadedVideo?.url ? "Saved" : isUploadingVideo ? "Uploading" : "Waiting"}
+                      {uploadedVideo?.publicId ? "Saved" : isUploadingVideo ? "Uploading" : "Waiting"}
                     </p>
                   </div>
                 </div>
@@ -649,13 +614,13 @@ export default function SOSActive() {
                         <p className="mt-1 text-xs text-slate-400">
                           {isUploadingVideo
                             ? "Uploading video..."
-                            : uploadedVideo?.url
+                            : uploadedVideo?.publicId
                             ? "Video saved."
                             : "The local video will be ready when the session ends."}
                         </p>
                       </div>
                       <span className="rounded-full border border-white/10 px-3 py-1 text-[11px] uppercase tracking-[0.24em] text-slate-300">
-                        {isUploadingVideo ? "Uploading" : uploadedVideo?.url ? "Secured" : "Local"}
+                        {isUploadingVideo ? "Uploading" : uploadedVideo?.publicId ? "Secured" : "Local"}
                       </span>
                     </div>
                     <div className="mt-4 flex flex-wrap gap-3">
@@ -668,15 +633,31 @@ export default function SOSActive() {
                           Download video
                         </a>
                       ) : null}
-                      {uploadedVideo?.url ? (
-                        <a
-                          href={uploadedVideo.url}
-                          target="_blank"
-                          rel="noreferrer"
+                      {uploadedVideo?.publicId ? (
+                        <button
+                          type="button"
+                          onClick={() => void openSavedEvidence(uploadedVideo.publicId)}
                           className="inline-flex rounded-full bg-rose-500 px-4 py-2 text-sm font-medium text-white"
                         >
                           Open saved video
-                        </a>
+                        </button>
+                      ) : failedVideoFile ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCameraError("");
+                            setIsUploadingVideo(true);
+                            void uploadEvidence(failedVideoFile, { mediaType: "video" })
+                              .then(setUploadedVideo)
+                              .then(() => setFailedVideoFile(null))
+                              .catch((error) => setCameraError(error.message || "Video upload failed."))
+                              .finally(() => setIsUploadingVideo(false));
+                          }}
+                          disabled={isUploadingVideo}
+                          className="inline-flex rounded-full border border-white/20 px-4 py-2 text-sm text-white disabled:opacity-50"
+                        >
+                          {isUploadingVideo ? "Uploading..." : "Retry video upload"}
+                        </button>
                       ) : null}
                     </div>
                   </div>
@@ -700,15 +681,27 @@ export default function SOSActive() {
                               {capture.status}
                             </span>
                           </div>
-                          {capture.cloudUrl ? (
-                            <a
-                              href={capture.cloudUrl}
-                              target="_blank"
-                              rel="noreferrer"
+                          {capture.cloudId ? (
+                            <button
+                              type="button"
+                              onClick={() => void openSavedEvidence(capture.cloudId)}
                               className="inline-flex rounded-full bg-sky-500 px-3 py-1 text-xs font-medium text-white"
                             >
                               Open saved photo
-                            </a>
+                            </button>
+                          ) : capture.status === "error" && capture.file ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPhotoCaptures((current) => current.map((item) => item.id === capture.id ? { ...item, status: "uploading", error: "" } : item));
+                                void uploadEvidence(capture.file, { mediaType: "photo", captureAt: capture.capturedAt })
+                                  .then((result) => setPhotoCaptures((current) => current.map((item) => item.id === capture.id ? { ...item, status: "uploaded", cloudId: result.publicId } : item)))
+                                  .catch((error) => setPhotoCaptures((current) => current.map((item) => item.id === capture.id ? { ...item, status: "error", error: error.message || "Photo upload failed." } : item)));
+                              }}
+                              className="inline-flex rounded-full border border-white/20 px-3 py-1 text-xs text-white"
+                            >
+                              Retry upload
+                            </button>
                           ) : null}
                           {capture.error ? (
                             <p className="text-xs text-amber-200">{capture.error}</p>
@@ -726,23 +719,15 @@ export default function SOSActive() {
             </>
           ) : (
             <div className="rounded-3xl border border-white/10 bg-slate-900/60 p-5">
-              <p className="font-semibold">Sender details</p>
+              <p className="font-semibold">Alert details</p>
               <div className="mt-4 grid gap-3 sm:grid-cols-2">
                 <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
                   <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Name</p>
                   <p className="mt-2 text-sm font-medium text-white">{receiverDetails.senderName}</p>
                 </div>
                 <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
-                  <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Email</p>
-                  <p className="mt-2 text-sm font-medium text-white break-all">{receiverDetails.senderEmail}</p>
-                </div>
-                <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
                   <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Trigger</p>
                   <p className="mt-2 text-sm font-medium text-white capitalize">{receiverDetails.source.replace(/-/g, " ")}</p>
-                </div>
-                <div className="rounded-2xl border border-white/10 bg-white/5 p-4">
-                  <p className="text-xs uppercase tracking-[0.24em] text-slate-500">Primary Contact</p>
-                  <p className="mt-2 text-sm font-medium text-white">{receiverDetails.targetContactName}</p>
                 </div>
               </div>
             </div>

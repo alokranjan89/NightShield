@@ -1,4 +1,4 @@
-import { SignedIn, SignedOut, useAuth, useUser } from "@clerk/clerk-react";
+import { Show, useAuth, useUser } from "@clerk/react";
 import {
   Navigate,
   Route,
@@ -6,7 +6,7 @@ import {
   useLocation,
   useNavigate,
 } from "react-router-dom";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect, useRef } from "react";
 
 import AlertPopup from "./components/AlertPopup.jsx";
 import Navbar from "./components/Navbar.jsx";
@@ -22,15 +22,16 @@ import Settings from "./pages/Settings.jsx";
 import SOSActive from "./pages/SOSActive.jsx";
 
 import { socket, socketUrl } from "./services/socket";
+import { clearAccountStorage } from "./services/api.js";
 import { playIncomingAlertCue, unlockAlarmAudio } from "./utils/alarm.js";
 
 function ProtectedRoute({ children }) {
   return (
     <>
-      <SignedIn>{children}</SignedIn>
-      <SignedOut>
+      <Show when="signed-in">{children}</Show>
+      <Show when="signed-out">
         <Navigate to="/login" replace />
-      </SignedOut>
+      </Show>
     </>
   );
 }
@@ -38,11 +39,12 @@ function ProtectedRoute({ children }) {
 function AppShell() {
   const { incomingAlert, dismissIncomingAlert, setIncomingAlert, settings } =
     useSOSContext();
-  const { getToken } = useAuth();
+  const { getToken, isSignedIn } = useAuth();
   const { user } = useUser();
   const location = useLocation();
   const navigate = useNavigate();
   const isSOSActiveRoute = location.pathname === "/sos-active";
+  const socketUserIdRef = useRef(null);
 
   useEffect(() => {
     const unlockAudio = () => {
@@ -61,20 +63,31 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
-    if (!user) {
+    if (!isSignedIn || !user?.id) {
       socket.disconnect();
+      socketUserIdRef.current = null;
       return;
     }
 
     const userId = user.id;
+    if (
+      socketUserIdRef.current &&
+      socketUserIdRef.current !== userId
+    ) {
+      socket.disconnect();
+      socketUserIdRef.current = null;
+    }
+
+    let isCancelled = false;
     const connectSocket = async () => {
       const token = await getToken();
 
-      if (!token) {
+      if (isCancelled || !token) {
         return;
       }
 
       socket.auth = { token };
+      socketUserIdRef.current = userId;
 
       if (!socket.connected) {
         socket.connect();
@@ -124,8 +137,17 @@ function AppShell() {
     return () => {
       socket.off("SOS_ALERT", handleAlert);
       socket.off("SOS_RESOLVED", handleResolved);
+      isCancelled = true;
     };
-  }, [getToken, location.pathname, navigate, setIncomingAlert, settings.soundEnabled, user]);
+  }, [
+    getToken,
+    isSignedIn,
+    location.pathname,
+    navigate,
+    setIncomingAlert,
+    settings.soundEnabled,
+    user,
+  ]);
 
   return (
     <div className="app-shell flex min-h-screen flex-col bg-slate-950 text-slate-100">
@@ -184,8 +206,26 @@ function AppShell() {
 }
 
 export default function App() {
+  const { isSignedIn } = useAuth();
+  const { user } = useUser();
+  const accountKey = isSignedIn && user?.id ? `user:${user.id}` : "guest";
+  const previousAccountKeyRef = useRef(accountKey);
+  const currentUserId = isSignedIn && user?.id ? user.id : null;
+  const previousUserIdRef = useRef(currentUserId);
+
+  useLayoutEffect(() => {
+    if (previousAccountKeyRef.current !== accountKey) {
+      socket.disconnect();
+      if (previousUserIdRef.current) {
+        clearAccountStorage(previousUserIdRef.current);
+      }
+      previousAccountKeyRef.current = accountKey;
+      previousUserIdRef.current = currentUserId;
+    }
+  }, [accountKey, currentUserId]);
+
   return (
-    <SOSProvider>
+    <SOSProvider key={accountKey}>
       <AppShell />
     </SOSProvider>
   );

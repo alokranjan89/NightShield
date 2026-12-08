@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   buildSOSPayload,
   isGuestUserId,
@@ -18,36 +18,86 @@ export default function useSOS({
   user,
   getToken,
 }) {
-  const {
-    location,
-    error: locationError,
-    isFetchingLocation,
-    requestLocation,
-  } = useLocation();
+  const { location, error: locationError, isFetchingLocation, requestLocation, clearLocation } =
+    useLocation(user?.id);
   const [status, setStatus] = useState(SOS_STATUS.idle);
   const [error, setError] = useState("");
   const [isSOSActive, setIsSOSActive] = useState(false);
   const [isSending, setIsSending] = useState(false);
   const [incomingAlert, setIncomingAlert] = useState(null);
   const [activeAlert, setActiveAlert] = useState(null);
+  const [stateUserId, setStateUserId] = useState(user?.id);
+  const userIdRef = useRef(user?.id);
+  const operationEpochRef = useRef(0);
+  userIdRef.current = user?.id;
+  const isCurrentOperation = useCallback(
+    (requestUserId, requestEpoch) =>
+      userIdRef.current === requestUserId &&
+      operationEpochRef.current === requestEpoch,
+    []
+  );
+
+  useEffect(() => {
+    operationEpochRef.current += 1;
+    setStateUserId(user?.id);
+    setStatus(SOS_STATUS.idle);
+    setError("");
+    setIsSOSActive(false);
+    setIsSending(false);
+    setIncomingAlert(null);
+    setActiveAlert(null);
+    clearLocation();
+  }, [clearLocation, user?.id]);
+
+  const setIncomingAlertForUser = useCallback(
+    (nextAlert) => {
+      const requestUserId = user?.id;
+      if (userIdRef.current !== requestUserId) {
+        return;
+      }
+
+      setIncomingAlert((currentAlert) => {
+        if (userIdRef.current !== requestUserId) {
+          return currentAlert;
+        }
+
+        return typeof nextAlert === "function"
+          ? nextAlert(currentAlert)
+          : nextAlert;
+      });
+    },
+    [user?.id]
+  );
 
   const syncUserLocation = useCallback(async () => {
-    if (isGuestUserId(user?.id) || !settings.locationEnabled) {
+    const requestUserId = user?.id;
+    const requestEpoch = operationEpochRef.current;
+    if (isGuestUserId(requestUserId) || !settings.locationEnabled) {
       return false;
     }
 
     try {
       const nextLocation = await requestLocation();
+      if (!isCurrentOperation(requestUserId, requestEpoch)) {
+        return false;
+      }
+
       await saveUserLocation({
-        userId: user.id,
+        userId: requestUserId,
         location: nextLocation,
         getToken,
       });
-      return true;
+      return isCurrentOperation(requestUserId, requestEpoch);
     } catch {
       return false;
     }
-  }, [getToken, requestLocation, settings.locationEnabled, user?.id]);
+  }, [
+    getToken,
+    isCurrentOperation,
+    requestLocation,
+    settings.locationEnabled,
+    user?.id,
+  ]);
 
   useEffect(() => {
     let isCancelled = false;
@@ -88,6 +138,11 @@ export default function useSOS({
   }, [syncUserLocation]);
 
   function beginHold() {
+    const requestUserId = user?.id;
+    if (userIdRef.current !== requestUserId) {
+      return;
+    }
+
     if (isSending || isSOSActive) {
       return;
     }
@@ -98,21 +153,35 @@ export default function useSOS({
   }
 
   function stopHold() {
+    if (userIdRef.current !== user?.id) {
+      return;
+    }
+
     if (status === SOS_STATUS.holding) {
       setStatus(SOS_STATUS.idle);
     }
   }
 
   async function retryLocation() {
+    const requestUserId = user?.id;
+    const requestEpoch = operationEpochRef.current;
     setError("");
     const nextLocation = await requestLocation();
-    if (!isGuestUserId(user.id)) {
+    if (!isCurrentOperation(requestUserId, requestEpoch)) {
+      return null;
+    }
+
+    if (!isGuestUserId(requestUserId)) {
       await saveUserLocation({
-        userId: user.id,
+        userId: requestUserId,
         location: nextLocation,
         getToken,
       });
     }
+    if (!isCurrentOperation(requestUserId, requestEpoch)) {
+      return null;
+    }
+
     if (!isSOSActive && status === SOS_STATUS.error) {
       setStatus(SOS_STATUS.idle);
     }
@@ -120,6 +189,13 @@ export default function useSOS({
   }
 
   async function triggerSOS(options = {}) {
+    const requestUserId = user?.id;
+    const requestEpoch = operationEpochRef.current + 1;
+    operationEpochRef.current = requestEpoch;
+    if (!isCurrentOperation(requestUserId, requestEpoch)) {
+      return null;
+    }
+
     setError("");
     setIsSending(true);
     setIsSOSActive(true);
@@ -130,20 +206,35 @@ export default function useSOS({
         await unlockAlarmAudio();
       }
 
+      if (!isCurrentOperation(requestUserId, requestEpoch)) {
+        return null;
+      }
+
       let nextLocation = null;
       let nextLocationError = "";
 
       if (settings.locationEnabled) {
         try {
           nextLocation = await requestLocation();
-          if (!isGuestUserId(user.id)) {
+          if (!isCurrentOperation(requestUserId, requestEpoch)) {
+            return null;
+          }
+
+          if (!isGuestUserId(requestUserId)) {
             await saveUserLocation({
-              userId: user.id,
+              userId: requestUserId,
               location: nextLocation,
               getToken,
             });
           }
+          if (!isCurrentOperation(requestUserId, requestEpoch)) {
+            return null;
+          }
         } catch (locationRequestError) {
+          if (!isCurrentOperation(requestUserId, requestEpoch)) {
+            return null;
+          }
+
           nextLocationError =
             locationRequestError.message || "Location could not be fetched.";
         }
@@ -160,6 +251,10 @@ export default function useSOS({
       });
 
       const alert = await sendSOS(payload, getToken);
+      if (!isCurrentOperation(requestUserId, requestEpoch)) {
+        return null;
+      }
+
       setActiveAlert(alert);
       setAlerts((current) => [alert, ...current]);
       setStatus(SOS_STATUS.sent);
@@ -170,17 +265,29 @@ export default function useSOS({
 
       return alert;
     } catch (requestError) {
+      if (!isCurrentOperation(requestUserId, requestEpoch)) {
+        return null;
+      }
+
       setError(requestError.message || "Unable to send SOS.");
       setStatus(SOS_STATUS.error);
       setIsSOSActive(false);
       setActiveAlert(null);
       throw requestError;
     } finally {
-      setIsSending(false);
+      if (isCurrentOperation(requestUserId, requestEpoch)) {
+        setIsSending(false);
+      }
     }
   }
 
   function cancelSOS() {
+    const requestUserId = user?.id;
+    if (userIdRef.current !== requestUserId) {
+      return;
+    }
+
+    operationEpochRef.current += 1;
     setIsSOSActive(false);
     setActiveAlert(null);
     setStatus(SOS_STATUS.idle);
@@ -188,13 +295,19 @@ export default function useSOS({
   }
 
   async function resolveSOS(alertId) {
+    const requestUserId = user?.id;
+    const requestEpoch = operationEpochRef.current;
     try {
       await resolveSOSSession(alertId, getToken);
     } catch {
       // Keep local cleanup even if the resolve request fails.
     }
 
-    setAlerts((current) => resolveAlert(current, alertId));
+    if (!isCurrentOperation(requestUserId, requestEpoch)) {
+      return;
+    }
+
+    setAlerts((current) => resolveAlert(current, alertId, requestUserId));
     setIsSOSActive(false);
     setActiveAlert(null);
     setStatus(SOS_STATUS.idle);
@@ -202,30 +315,35 @@ export default function useSOS({
   }
 
   function dismissIncomingAlert() {
-    setIncomingAlert(null);
+    setIncomingAlertForUser(null);
   }
 
-  function resetSOSState() {
+  const resetSOSState = useCallback(() => {
+    operationEpochRef.current += 1;
     setActiveAlert(null);
     setIsSOSActive(false);
+    setIsSending(false);
     setStatus(SOS_STATUS.idle);
     setError("");
-  }
+    setIncomingAlert(null);
+    clearLocation();
+  }, [clearLocation]);
 
   const friendlyLocationError = locationError
     ? "Location access is off right now. You can still send an alert and update permissions later."
     : "";
+  const hasCurrentState = stateUserId === user?.id;
 
   return {
-    status,
-    error: error || friendlyLocationError,
-    isSOSActive,
-    isSending,
+    status: hasCurrentState ? status : SOS_STATUS.idle,
+    error: hasCurrentState ? error || friendlyLocationError : "",
+    isSOSActive: hasCurrentState && isSOSActive,
+    isSending: hasCurrentState && isSending,
     location,
-    isFetchingLocation,
-    incomingAlert,
-    setIncomingAlert,
-    activeAlert,
+    isFetchingLocation: hasCurrentState && isFetchingLocation,
+    incomingAlert: hasCurrentState ? incomingAlert : null,
+    setIncomingAlert: setIncomingAlertForUser,
+    activeAlert: hasCurrentState ? activeAlert : null,
     beginHold,
     stopHold,
     retryLocation,

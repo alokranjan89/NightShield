@@ -4,41 +4,87 @@ import {
   MOCK_RECENT_ALERTS,
 } from "../utils/constants.js";
 
-const STORAGE_KEYS = {
-  contacts: "nightshield-contacts",
-  settings: "nightshield-settings",
-  alerts: "nightshield-alerts",
-};
-
-const configuredApiBaseUrl = import.meta.env.VITE_API_BASE_URL?.trim() || "";
+const STORAGE_PREFIX = "nightshield:v2";
+const STORAGE_DATA_KEYS = ["contacts", "settings", "alerts"];
+const LEGACY_STORAGE_KEYS = [
+  "nightshield-contacts",
+  "nightshield-settings",
+  "nightshield-alerts",
+];
+const clientEnv = import.meta.env || {};
+const processEnv = globalThis.process?.env || {};
+const configuredApiBaseUrl =
+  clientEnv.VITE_API_BASE_URL?.trim() ||
+  processEnv.VITE_API_BASE_URL?.trim() ||
+  "";
 const API_BASE_URL =
-  configuredApiBaseUrl || (import.meta.env.DEV ? "http://localhost:5000" : "");
-const USE_MOCK_API = import.meta.env.VITE_USE_MOCK_API === "true";
+  configuredApiBaseUrl || (clientEnv.DEV ? "http://localhost:5000" : "");
+const USE_MOCK_API = clientEnv.VITE_USE_MOCK_API === "true";
 
 export function isGuestUserId(userId) {
   return !userId || userId === "guest-user" || String(userId).startsWith("guest-");
 }
 
-function readStorage(key, fallback) {
+export function getStorageScope(userId) {
+  return isGuestUserId(userId)
+    ? "guest"
+    : `user:${encodeURIComponent(String(userId))}`;
+}
+
+function getStorageKey(userId, key) {
+  return `${STORAGE_PREFIX}:${getStorageScope(userId)}:${key}`;
+}
+
+function readStorage(userId, key, fallback) {
   if (typeof window === "undefined") {
     return fallback;
   }
 
   try {
-    const stored = window.localStorage.getItem(key);
+    const stored = window.localStorage.getItem(getStorageKey(userId, key));
     return stored ? JSON.parse(stored) : fallback;
   } catch {
     return fallback;
   }
 }
 
-function writeStorage(key, value) {
+function writeStorage(userId, key, value) {
   if (typeof window === "undefined") {
     return value;
   }
 
-  window.localStorage.setItem(key, JSON.stringify(value));
+  window.localStorage.setItem(getStorageKey(userId, key), JSON.stringify(value));
   return value;
+}
+
+function sanitizePersistedAlert(alert) {
+  return {
+    id: alert.id,
+    type: alert.type,
+    status: alert.status,
+    createdAt: alert.createdAt,
+    source: alert.source,
+    nearbyUsers: alert.nearbyUsers || 0,
+    contactsNotified: alert.contactsNotified || 0,
+  };
+}
+
+export function clearLegacyStorage() {
+  if (typeof window === "undefined") {
+    return;
+  }
+
+  LEGACY_STORAGE_KEYS.forEach((key) => window.localStorage.removeItem(key));
+}
+
+export function clearAccountStorage(userId) {
+  if (typeof window === "undefined" || isGuestUserId(userId)) {
+    return;
+  }
+
+  STORAGE_DATA_KEYS.forEach((key) => {
+    window.localStorage.removeItem(getStorageKey(userId, key));
+  });
 }
 
 function normalizeAlertResponse(response, payload) {
@@ -90,11 +136,20 @@ async function requestJson(path, options = {}) {
   return body;
 }
 
-export function getInitialData() {
+export function getInitialData(userId) {
+  const isGuest = isGuestUserId(userId);
+  const storedAlerts = isGuest
+    ? readStorage(userId, "alerts", MOCK_RECENT_ALERTS)
+    : [];
+
   return {
-    contacts: readStorage(STORAGE_KEYS.contacts, DEFAULT_CONTACTS),
-    settings: readStorage(STORAGE_KEYS.settings, DEFAULT_SETTINGS),
-    alerts: readStorage(STORAGE_KEYS.alerts, MOCK_RECENT_ALERTS),
+    contacts: isGuest
+      ? readStorage(userId, "contacts", DEFAULT_CONTACTS)
+      : [],
+    settings: readStorage(userId, "settings", DEFAULT_SETTINGS),
+    alerts: Array.isArray(storedAlerts)
+      ? storedAlerts.map(sanitizePersistedAlert)
+      : [],
   };
 }
 
@@ -158,7 +213,7 @@ export async function sendSOS(data, getToken) {
 
   await new Promise((resolve) => window.setTimeout(resolve, 1200));
 
-  const currentAlerts = readStorage(STORAGE_KEYS.alerts, MOCK_RECENT_ALERTS);
+  const currentAlerts = readStorage(data.userId, "alerts", MOCK_RECENT_ALERTS);
   const nextAlert = normalizeAlertResponse(
     {
       id: `alert-${Date.now()}`,
@@ -171,7 +226,7 @@ export async function sendSOS(data, getToken) {
     data
   );
 
-  writeStorage(STORAGE_KEYS.alerts, [nextAlert, ...currentAlerts]);
+  saveAlerts([nextAlert, ...currentAlerts], data.userId);
   return nextAlert;
 }
 
@@ -196,6 +251,27 @@ export async function fetchSOSHistory(userId, getToken) {
   });
   return Array.isArray(response)
     ? response.map((item) => normalizeAlertResponse(item, item.payload || null))
+    : [];
+}
+
+export async function fetchContacts(userId, getToken) {
+  if (!API_BASE_URL || isGuestUserId(userId)) {
+    return [];
+  }
+
+  const response = await requestJson(
+    `/api/contacts/${encodeURIComponent(userId)}`,
+    { getToken }
+  );
+  return Array.isArray(response)
+    ? response.map((contact) => ({
+        id: contact.id || contact._id,
+        contactUserId: contact.contactUserId || "",
+        name: contact.name || "",
+        phone: contact.phone || "",
+        relation: contact.relation || "",
+        isPrimary: Boolean(contact.isPrimary),
+      }))
     : [];
 }
 
@@ -238,6 +314,23 @@ export async function uploadSOSEvidence({
   return body;
 }
 
+export async function getSOSEvidenceUrl({ sosId, publicId, getToken }) {
+  if (!API_BASE_URL) {
+    throw new Error("API base URL is not configured.");
+  }
+  const authToken = getToken ? await getToken() : "";
+  const query = new URLSearchParams({ publicId });
+  const response = await fetch(
+    `${API_BASE_URL}/api/sos/evidence/${encodeURIComponent(sosId)}/access?${query}`,
+    { headers: authToken ? { Authorization: `Bearer ${authToken}` } : undefined }
+  );
+  const body = await response.json().catch(() => null);
+  if (!response.ok || !body?.url) {
+    throw new Error(body?.message || "Unable to open saved evidence. Please retry.");
+  }
+  return body.url;
+}
+
 export async function saveUserLocation({ userId, location, getToken }) {
   if (!API_BASE_URL || isGuestUserId(userId) || !location) {
     return null;
@@ -266,22 +359,30 @@ export async function syncContactsToServer({ userId, contacts, getToken }) {
   });
 }
 
-export function saveContacts(contacts) {
-  return writeStorage(STORAGE_KEYS.contacts, contacts);
+export function saveContacts(contacts, userId) {
+  if (!isGuestUserId(userId)) {
+    return contacts;
+  }
+
+  return writeStorage(userId, "contacts", contacts);
 }
 
-export function saveSettings(settings) {
-  return writeStorage(STORAGE_KEYS.settings, settings);
+export function saveSettings(settings, userId) {
+  return writeStorage(userId, "settings", settings);
 }
 
-export function saveAlerts(alerts) {
-  return writeStorage(STORAGE_KEYS.alerts, alerts);
+export function saveAlerts(alerts, userId) {
+  if (isGuestUserId(userId)) {
+    writeStorage(userId, "alerts", alerts.map(sanitizePersistedAlert));
+  }
+
+  return alerts;
 }
 
-export function resolveAlert(alerts, alertId) {
+export function resolveAlert(alerts, alertId, userId) {
   const nextAlerts = alerts.map((alert) =>
     alert.id === alertId ? { ...alert, status: "Resolved" } : alert
   );
 
-  return saveAlerts(nextAlerts);
+  return saveAlerts(nextAlerts, userId);
 }

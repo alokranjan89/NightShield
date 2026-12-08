@@ -1,19 +1,47 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
-export default function useLocation() {
-  const [location, setLocation] = useState(null);
-  const [error, setError] = useState("");
-  const [isFetchingLocation, setIsFetchingLocation] = useState(false);
+const emptyState = (scope) => ({
+  scope,
+  location: null,
+  error: "",
+  isFetchingLocation: false,
+});
+
+export default function useLocation(scopeId) {
+  const [state, setState] = useState(() => emptyState(scopeId));
+  const scopeRef = useRef(scopeId);
+  scopeRef.current = scopeId;
+  const visibleState = state.scope === scopeId ? state : emptyState(scopeId);
+
+  useEffect(() => {
+    setState(emptyState(scopeId));
+  }, [scopeId]);
+
+  const clearLocation = useCallback(() => {
+    setState(emptyState(scopeRef.current));
+  }, []);
 
   const requestLocation = useCallback(async () => {
+    const requestScope = scopeId;
+
     if (!navigator.geolocation) {
       const message = "Location services are not available in this browser.";
-      setError(message);
+      if (scopeRef.current === requestScope) {
+        setState((current) => ({
+          ...(current.scope === requestScope
+            ? current
+            : emptyState(requestScope)),
+          error: message,
+        }));
+      }
       throw new Error(message);
     }
 
-    setIsFetchingLocation(true);
-    setError("");
+    setState((current) => ({
+      ...(current.scope === requestScope ? current : emptyState(requestScope)),
+      isFetchingLocation: true,
+      error: "",
+    }));
 
     try {
       const position = await new Promise((resolve, reject) => {
@@ -31,21 +59,43 @@ export default function useLocation() {
         capturedAt: new Date().toISOString(),
       };
 
-      setLocation(nextLocation);
+      if (scopeRef.current === requestScope) {
+        setState((current) => ({
+          ...(current.scope === requestScope
+            ? current
+            : emptyState(requestScope)),
+          location: nextLocation,
+        }));
+      }
       return nextLocation;
     } catch (requestError) {
       const message = requestError.message || "Unable to fetch location.";
-      setError(message);
+      if (scopeRef.current === requestScope) {
+        setState((current) => ({
+          ...(current.scope === requestScope
+            ? current
+            : emptyState(requestScope)),
+          error: message,
+        }));
+      }
       throw requestError;
     } finally {
-      setIsFetchingLocation(false);
+      if (scopeRef.current === requestScope) {
+        setState((current) => ({
+          ...(current.scope === requestScope
+            ? current
+            : emptyState(requestScope)),
+          isFetchingLocation: false,
+        }));
+      }
     }
-  }, []);
+  }, [scopeId]);
 
   return {
-    location,
-    error,
-    isFetchingLocation,
+    location: visibleState.location,
+    error: visibleState.error,
+    isFetchingLocation: visibleState.isFetchingLocation,
     requestLocation,
+    clearLocation,
   };
 }

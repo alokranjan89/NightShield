@@ -1,4 +1,4 @@
-import { SignedIn, SignedOut, UserButton, useAuth } from "@clerk/clerk-react";
+import { Show, UserButton, useAuth } from "@clerk/react";
 import { useState } from "react";
 import { Link, NavLink } from "react-router-dom";
 import { APP_NAME, NAV_ITEMS } from "../utils/constants.js";
@@ -48,7 +48,7 @@ export default function Navbar() {
             >
               SOS
             </NavLink>
-            <SignedIn>
+            <Show when="signed-in">
               <UserButton
                 appearance={{
                   elements: {
@@ -56,15 +56,15 @@ export default function Navbar() {
                   },
                 }}
               />
-            </SignedIn>
-            <SignedOut>
+            </Show>
+            <Show when="signed-out">
               <NavLink
                 to="/login"
                 className="inline-flex min-h-10 items-center justify-center rounded-full border border-white/10 px-4 text-sm font-medium text-slate-200"
               >
                 Login
               </NavLink>
-            </SignedOut>
+            </Show>
           </div>
         </div>
 
@@ -125,7 +125,7 @@ export default function Navbar() {
           >
             SOS
           </NavLink>
-          <SignedIn>
+          <Show when="signed-in">
             <UserButton
               appearance={{
                 elements: {
@@ -133,15 +133,15 @@ export default function Navbar() {
                 },
               }}
             />
-          </SignedIn>
-          <SignedOut>
+          </Show>
+          <Show when="signed-out">
             <NavLink
               to="/login"
               className="inline-flex min-h-10 items-center justify-center rounded-full border border-white/10 px-4 text-sm font-medium text-slate-200"
             >
               Login
             </NavLink>
-          </SignedOut>
+          </Show>
         </div>
       </div>
     </header>

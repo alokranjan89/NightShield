@@ -1,4 +1,4 @@
-import { useAuth } from "@clerk/clerk-react";
+import { useAuth } from "@clerk/react";
 import { Link, useNavigate } from "react-router-dom";
 import SOSButton from "../components/SOSButton.jsx";
 import StatusIndicator from "../components/StatusIndicator.jsx";

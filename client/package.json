@@ -1,8 +1,12 @@
 {
   "name": "nightshield",
-  "private": true,
   "version": "0.0.0",
+  "private": true,
+  "description": "",
+  "license": "ISC",
+  "author": "",
   "type": "module",
+  "main": "eslint.config.js",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
@@ -10,7 +14,7 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@clerk/clerk-react": "^5.61.4",
+    "@clerk/react": "^6.20.1",
     "@vercel/analytics": "^2.0.1",
     "leaflet": "^1.9.4",
     "leaflet-routing-machine": "^3.2.12",

@@ -1,16 +1,29 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useCallback, useEffect, useMemo, useState } from "react";
-import { useAuth, useUser } from "@clerk/clerk-react";
+import {
+  createContext,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useState,
+} from "react";
+import { useAuth, useUser } from "@clerk/react";
 import useSOS from "../hooks/useSOS.js";
 import {
+  clearAccountStorage,
+  clearLegacyStorage,
+  fetchContacts,
   fetchSOSHistory,
   getInitialData,
+  getStorageScope,
   isGuestUserId,
   saveAlerts,
   saveContacts,
   saveSettings,
   syncContactsToServer,
 } from "../services/api.js";
+import { createAccountScopeGuard, getVisibleAccountData } from "../utils/accountScope.js";
+import { DEFAULT_SETTINGS } from "../utils/constants.js";
 
 export const SOSContext = createContext(null);
 
@@ -32,68 +45,162 @@ function getGuestUserId() {
 }
 
 export function SOSProvider({ children }) {
-  const initialData = useMemo(() => getInitialData(), []);
-  const [contacts, setContacts] = useState(initialData.contacts);
-  const [settings, setSettings] = useState(initialData.settings);
-  const [alerts, setAlerts] = useState(initialData.alerts);
   const { isLoaded, isSignedIn, signOut, getToken } = useAuth();
   const { user } = useUser();
+  const guestUserId = useMemo(() => getGuestUserId(), []);
+  const isAuthenticatedAccount = Boolean(isLoaded && isSignedIn && user?.id);
+  const accountUserId = isAuthenticatedAccount ? user.id : guestUserId;
+  const scope = getStorageScope(accountUserId);
+  const scopeGuard = useMemo(() => createAccountScopeGuard(), []);
+
+  useLayoutEffect(() => {
+    scopeGuard.setCurrentScope(scope);
+  }, [scope, scopeGuard]);
+
+  const [accountData, setAccountData] = useState(() => ({
+    scope,
+    ...getInitialData(accountUserId),
+  }));
+  const visibleData = getVisibleAccountData(accountData, scope);
+
+  const updateDataForScope = useCallback(
+    (expectedScope, update) => {
+      if (!scopeGuard.isCurrent(expectedScope)) {
+        return;
+      }
+
+      setAccountData((current) => {
+        if (
+          !scopeGuard.isCurrent(expectedScope) ||
+          current.scope !== expectedScope
+        ) {
+          return current;
+        }
+
+        return typeof update === "function" ? update(current) : update;
+      });
+    },
+    [scopeGuard]
+  );
+
+  const setScopedAlerts = useCallback(
+    (nextAlerts) => {
+      updateDataForScope(scope, (current) => ({
+        ...current,
+        alerts:
+          typeof nextAlerts === "function"
+            ? nextAlerts(current.alerts)
+            : nextAlerts,
+      }));
+    },
+    [scope, updateDataForScope]
+  );
 
   const mergedUser = useMemo(
     () => ({
-      id: user?.id || getGuestUserId(),
+      id: accountUserId,
       name:
         user?.fullName ||
         user?.primaryEmailAddress?.emailAddress ||
         "Guest User",
       email: user?.primaryEmailAddress?.emailAddress || "",
     }),
-    [user]
+    [accountUserId, user]
   );
 
   const sos = useSOS({
-    setAlerts,
-    contacts,
-    settings,
+    setAlerts: setScopedAlerts,
+    contacts: visibleData.contacts,
+    settings: visibleData.settings,
     user: mergedUser,
     getToken,
   });
 
   useEffect(() => {
-    saveAlerts(alerts);
-  }, [alerts]);
+    clearLegacyStorage();
+  }, []);
 
   useEffect(() => {
     let isCancelled = false;
 
-    async function hydrateSOSHistory() {
-      if (!isSignedIn || isGuestUserId(mergedUser.id)) {
+    if (!isAuthenticatedAccount) {
+      return () => {
+        isCancelled = true;
+      };
+    }
+
+    async function hydrateAccountData() {
+      const [contactsResult, historyResult] = await Promise.allSettled([
+        fetchContacts(accountUserId, getToken),
+        fetchSOSHistory(accountUserId, getToken),
+      ]);
+
+      if (isCancelled || !scopeGuard.isCurrent(scope)) {
         return;
       }
 
-      try {
-        const history = await fetchSOSHistory(mergedUser.id, getToken);
-
-        if (!isCancelled && history.length > 0) {
-          setAlerts(saveAlerts(history));
-        }
-      } catch (error) {
-        console.error("Failed to fetch SOS history", error);
+      if (contactsResult.status === "rejected") {
+        console.error("Failed to fetch emergency contacts", contactsResult.reason);
       }
+      if (historyResult.status === "rejected") {
+        console.error("Failed to fetch SOS history", historyResult.reason);
+      }
+
+      updateDataForScope(scope, (current) => {
+        const baseData =
+          current.scope === scope
+            ? current
+            : { scope, ...getInitialData(accountUserId) };
+        return {
+          ...baseData,
+          contacts:
+            contactsResult.status === "fulfilled"
+              ? contactsResult.value
+              : baseData.contacts,
+          alerts:
+            historyResult.status === "fulfilled"
+              ? historyResult.value
+              : baseData.alerts,
+        };
+      });
     }
 
-    void hydrateSOSHistory();
+    void hydrateAccountData();
 
     return () => {
       isCancelled = true;
     };
-  }, [getToken, isSignedIn, mergedUser.id]);
+  }, [
+    accountUserId,
+    getToken,
+    isAuthenticatedAccount,
+    scope,
+    scopeGuard,
+    updateDataForScope,
+  ]);
+
+  useEffect(() => {
+    if (accountData.scope !== scope) {
+      return;
+    }
+
+    saveContacts(accountData.contacts, accountUserId);
+    saveSettings(accountData.settings, accountUserId);
+    saveAlerts(accountData.alerts, accountUserId);
+  }, [accountData, accountUserId, scope]);
 
   const syncServerContacts = useCallback(
-    async (nextContacts) => {
+    async (nextContacts, expectedScope) => {
+      if (
+        !isAuthenticatedAccount ||
+        !scopeGuard.isCurrent(expectedScope)
+      ) {
+        return;
+      }
+
       try {
         await syncContactsToServer({
-          userId: mergedUser.id,
+          userId: accountUserId,
           contacts: nextContacts,
           getToken,
         });
@@ -101,62 +208,147 @@ export function SOSProvider({ children }) {
         console.error("Failed to sync contacts to server", error);
       }
     },
-    [getToken, mergedUser.id]
+    [
+      accountUserId,
+      getToken,
+      isAuthenticatedAccount,
+      scopeGuard,
+    ]
   );
+
+  const addContact = useCallback(
+    (contact) => {
+      if (!scopeGuard.isCurrent(scope)) {
+        return;
+      }
+
+      const nextContacts = [
+        {
+          id: crypto.randomUUID(),
+          isPrimary: visibleData.contacts.length === 0,
+          ...contact,
+        },
+        ...visibleData.contacts,
+      ];
+      updateDataForScope(scope, (current) => ({
+        ...current,
+        contacts: nextContacts,
+      }));
+      void syncServerContacts(nextContacts, scope);
+    },
+    [
+      scope,
+      scopeGuard,
+      syncServerContacts,
+      updateDataForScope,
+      visibleData.contacts,
+    ]
+  );
+
+  const deleteContact = useCallback(
+    (contactId) => {
+      if (!scopeGuard.isCurrent(scope)) {
+        return;
+      }
+
+      const nextContacts = visibleData.contacts.filter(
+        (contact) => contact.id !== contactId
+      );
+      updateDataForScope(scope, (current) => ({
+        ...current,
+        contacts: nextContacts,
+      }));
+      void syncServerContacts(nextContacts, scope);
+    },
+    [
+      scope,
+      scopeGuard,
+      syncServerContacts,
+      updateDataForScope,
+      visibleData.contacts,
+    ]
+  );
+
+  const markPrimary = useCallback(
+    (contactId) => {
+      if (!scopeGuard.isCurrent(scope)) {
+        return;
+      }
+
+      const nextContacts = visibleData.contacts.map((contact) => ({
+        ...contact,
+        isPrimary: contact.id === contactId,
+      }));
+      updateDataForScope(scope, (current) => ({
+        ...current,
+        contacts: nextContacts,
+      }));
+      void syncServerContacts(nextContacts, scope);
+    },
+    [
+      scope,
+      scopeGuard,
+      syncServerContacts,
+      updateDataForScope,
+      visibleData.contacts,
+    ]
+  );
+
+  const updateSettings = useCallback(
+    (partialSettings) => {
+      updateDataForScope(scope, (current) => ({
+        ...current,
+        settings: { ...current.settings, ...partialSettings },
+      }));
+    },
+    [scope, updateDataForScope]
+  );
+
+  const logout = useCallback(async () => {
+    const logoutUserId = accountUserId;
+    const logoutScope = scope;
+
+    if (!isGuestUserId(logoutUserId)) {
+      clearAccountStorage(logoutUserId);
+    }
+
+    sos.resetSOSState();
+    updateDataForScope(logoutScope, {
+      scope: "logged-out",
+      contacts: [],
+      settings: { ...DEFAULT_SETTINGS },
+      alerts: [],
+    });
+
+    await signOut({ redirectUrl: "/login" });
+  }, [accountUserId, scope, signOut, sos, updateDataForScope]);
 
   const value = useMemo(
     () => ({
-      contacts,
-      settings,
-      alerts,
+      contacts: visibleData.contacts,
+      settings: visibleData.settings,
+      alerts: visibleData.alerts,
       user: mergedUser,
       isLoaded,
       isSignedIn,
-      setIncomingAlert: sos.setIncomingAlert,
-      addContact(contact) {
-        const nextContacts = [
-          {
-            id: crypto.randomUUID(),
-            isPrimary: contacts.length === 0,
-            ...contact,
-          },
-          ...contacts,
-        ];
-        setContacts(saveContacts(nextContacts));
-        void syncServerContacts(nextContacts);
-      },
-      deleteContact(contactId) {
-        const nextContacts = contacts.filter((contact) => contact.id !== contactId);
-        setContacts(saveContacts(nextContacts));
-        void syncServerContacts(nextContacts);
-      },
-      markPrimary(contactId) {
-        const nextContacts = contacts.map((contact) => ({
-          ...contact,
-          isPrimary: contact.id === contactId,
-        }));
-        setContacts(saveContacts(nextContacts));
-        void syncServerContacts(nextContacts);
-      },
-      updateSettings(partialSettings) {
-        const nextSettings = { ...settings, ...partialSettings };
-        setSettings(saveSettings(nextSettings));
-      },
-      async logout() {
-        await signOut({ redirectUrl: "/login" });
-      },
+      addContact,
+      deleteContact,
+      markPrimary,
+      updateSettings,
+      logout,
       ...sos,
     }),
     [
-      alerts,
-      contacts,
+      addContact,
+      deleteContact,
       isLoaded,
       isSignedIn,
+      logout,
+      markPrimary,
       mergedUser,
-      settings,
-      signOut,
       sos,
-      syncServerContacts,
+      updateSettings,
+      visibleData,
     ]
   );
 
